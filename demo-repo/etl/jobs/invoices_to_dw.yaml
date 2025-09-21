@@ -1,0 +1,66 @@
+# Invoice to Data Warehouse ETL Job
+
+name: invoices_to_dw
+description: Transfers invoice data to the data warehouse for reporting
+schedule: "0 2 * * *" # Daily at 2 AM
+
+inputs:
+  - table: invoice_items
+    columns: 
+      - id
+      - net
+      - tax_rate  # Expects tax_rate as a fraction (0.19), not percent (19)
+      - country_code
+      - order_id
+      - product_id
+      - quantity
+      - created_at
+
+outputs:
+  - table: dw.fact_invoices
+    columns:
+      - invoice_item_id
+      - net_amount
+      - tax_amount
+      - gross_amount
+      - country_code
+      - order_id
+      - product_id
+      - quantity
+      - invoice_date
+
+transformation:
+  type: sql
+  script: |
+    INSERT INTO dw.fact_invoices (
+      invoice_item_id,
+      net_amount,
+      tax_amount,
+      gross_amount,
+      country_code,
+      order_id,
+      product_id,
+      quantity,
+      invoice_date
+    )
+    SELECT
+      i.id,
+      i.net,
+      i.net * i.tax_rate AS tax_amount,  # Expects tax_rate as fraction
+      i.net * (1 + i.tax_rate) AS gross_amount,
+      i.country_code,
+      i.order_id,
+      i.product_id,
+      i.quantity,
+      i.created_at::date
+    FROM
+      invoice_items i
+    WHERE
+      i.created_at >= (SELECT COALESCE(MAX(invoice_date), '1900-01-01') FROM dw.fact_invoices)
+    ORDER BY
+      i.created_at;
+
+error_handling:
+  retry_count: 3
+  retry_delay: 300 # seconds
+  notification_email: data-alerts@example.com

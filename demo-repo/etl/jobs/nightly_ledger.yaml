@@ -1,0 +1,169 @@
+# Nightly Ledger ETL Job
+
+name: nightly_ledger
+description: Processes daily financial transactions and posts to ledger
+schedule: "0 3 * * *" # Daily at 3 AM
+
+inputs:
+  - table: invoice_items
+    columns:
+      - id
+      - net
+      - tax_rate
+      - country_code
+      - order_id
+      - product_id
+      - created_at
+  - table: payments
+    columns:
+      - id
+      - amount
+      - payment_method
+      - order_id
+      - created_at
+
+outputs:
+  - table: gl_entries
+    columns:
+      - account_code
+      - amount
+      - debit_credit
+      - document_number
+      - document_type
+      - posting_date
+      - reference
+      - description
+
+dependencies:
+  - job: invoices_to_dw
+
+module:
+  path: ../standard/posting/POST_GL.ts
+  function: postToGL
+
+transformation:
+  type: script
+  language: typescript
+  code: |
+    import { postToGL, GLPostingParams, GLPostingEntry } from '../standard/posting/POST_GL';
+    
+    async function processLedgerEntries(date: string) {
+      const yesterday = new Date(date);
+      yesterday.setDate(yesterday.getDate() - 1);
+      const dateStr = yesterday.toISOString().slice(0, 10);
+      
+      // Get all invoices for the day
+      const invoices = await db.query(`
+        SELECT 
+          id,
+          net,
+          tax_rate,
+          country_code,
+          order_id
+        FROM 
+          invoice_items
+        WHERE 
+          created_at::date = $1
+      `, [dateStr]);
+      
+      // Get all payments for the day
+      const payments = await db.query(`
+        SELECT 
+          id,
+          amount,
+          payment_method,
+          order_id
+        FROM 
+          payments
+        WHERE 
+          created_at::date = $1
+      `, [dateStr]);
+      
+      // Process invoices
+      for (const invoice of invoices) {
+        const entries: GLPostingEntry[] = [];
+        
+        // Debit Accounts Receivable
+        entries.push({
+          accountCode: '120000', // A/R
+          amount: invoice.net * (1 + invoice.tax_rate),
+          debitCredit: 'D',
+          description: `Invoice ${invoice.id}`
+        });
+        
+        // Credit Revenue
+        entries.push({
+          accountCode: '400000', // Revenue
+          amount: invoice.net,
+          debitCredit: 'C',
+          description: `Invoice ${invoice.id}`
+        });
+        
+        // Credit Tax Payable
+        entries.push({
+          accountCode: '220000', // Tax Payable
+          amount: invoice.net * invoice.tax_rate,
+          debitCredit: 'C',
+          description: `VAT for Invoice ${invoice.id}`
+        });
+        
+        const params: GLPostingParams = {
+          postingDate: new Date(dateStr),
+          documentNumber: invoice.id.toString(),
+          documentType: 'INV',
+          entries
+        };
+        
+        // Post to GL
+        await postToGL(params);
+      }
+      
+      // Process payments
+      for (const payment of payments) {
+        const entries: GLPostingEntry[] = [];
+        
+        // Debit Cash or Payment Processor
+        let accountCode = '100000'; // Default Cash
+        
+        if (payment.payment_method === 'CREDIT_CARD') {
+          accountCode = '100100'; // Payment Processor
+        } else if (payment.payment_method === 'BANK_TRANSFER') {
+          accountCode = '100200'; // Bank
+        }
+        
+        entries.push({
+          accountCode,
+          amount: payment.amount,
+          debitCredit: 'D',
+          description: `Payment ${payment.id}`
+        });
+        
+        // Credit Accounts Receivable
+        entries.push({
+          accountCode: '120000', // A/R
+          amount: payment.amount,
+          debitCredit: 'C',
+          description: `Payment ${payment.id} for Order ${payment.order_id}`
+        });
+        
+        const params: GLPostingParams = {
+          postingDate: new Date(dateStr),
+          documentNumber: payment.id.toString(),
+          documentType: 'PMT',
+          entries
+        };
+        
+        // Post to GL
+        await postToGL(params);
+      }
+      
+      return {
+        invoices: invoices.length,
+        payments: payments.length
+      };
+    }
+
+error_handling:
+  retry_count: 3
+  retry_delay: 300 # seconds
+  notification_email: finance-alerts@example.com
